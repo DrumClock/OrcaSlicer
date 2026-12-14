@@ -1657,6 +1657,8 @@ static std::vector<Vec2d> get_path_of_change_filament(const Print& print)
 
         // Let the planner know we are traveling between objects.
         gcodegen.m_avoid_crossing_perimeters.use_external_mp_once();
+        // ORCA: the next travel leaves the prime tower, prime_tower_z_hop lifts on it.
+        gcodegen.m_travel_from_prime_tower = true;
         if (position_before_toolchange)
             gcodegen.synchronize_toolchange_position(*position_before_toolchange, gcode);
         return gcode;
@@ -1972,6 +1974,8 @@ static std::vector<Vec2d> get_path_of_change_filament(const Print& print)
 
         // Let the planner know we are traveling between objects.
         gcodegen.m_avoid_crossing_perimeters.use_external_mp_once();
+        // ORCA: the next travel leaves the prime tower, prime_tower_z_hop lifts on it.
+        gcodegen.m_travel_from_prime_tower = true;
         if (position_before_toolchange)
             gcodegen.synchronize_toolchange_position(*position_before_toolchange, gcode);
         return gcode;
@@ -10775,6 +10779,7 @@ std::string GCode::travel_to(const Point& point, ExtrusionRole role, std::string
     // The travel to the new object has been planned, later travels stay inside it.
     m_travel_to_other_object = false;
     m_travel_between_islands = false;
+    m_travel_from_prime_tower = false;
 
     // if needed, write the gcode_label_objects_end then gcode_label_objects_start
     m_writer.add_object_change_labels(gcode);
@@ -10856,12 +10861,8 @@ LiftType GCode::to_lift_type(ZHopType z_hop_types) {
 
 int GCode::island_index(const Point &point) const
 {
-    // Support layers have no islands of their own, all their travels count as "outside".
-    if (m_layer == nullptr || dynamic_cast<const SupportLayer*>(m_layer) != nullptr)
+    if (m_layer == nullptr)
         return -1;
-    const ExPolygons               &islands = m_layer->lslices;
-    const std::vector<BoundingBox> &bboxes  = m_layer->lslices_bboxes;
-    const bool                      use_bboxes = bboxes.size() == islands.size();
     // A point on the outer wall may lie a little outside the slice, accept it within one nozzle diameter.
     coord_t tolerance = scale_(0.4);
     if (m_writer.filament() != nullptr) {
@@ -10869,17 +10870,54 @@ int GCode::island_index(const Point &point) const
         if (extruder_id < m_config.nozzle_diameter.size())
             tolerance = scale_(m_config.nozzle_diameter.get_at(extruder_id));
     }
-    int near_idx = -1;
-    for (size_t i = 0; i < islands.size(); ++i) {
-        if (use_bboxes) {
-            BoundingBox bbox = bboxes[i];
-            bbox.offset(tolerance);
-            if (!bbox.contains(point))
-                continue;
-        }
-        if (islands[i].contains(point))
+
+    // While support is printed, m_layer is the support layer: use the islands of the object at the same height
+    // and the islands of the support, so that travels onto, off and between support islands are recognized too.
+    const SupportLayer *support_layer = dynamic_cast<const SupportLayer*>(m_layer);
+    const Layer        *object_layer  = support_layer == nullptr ? m_layer :
+        (m_layer->object() != nullptr ? m_layer->object()->get_layer_at_printz(m_layer->print_z, EPSILON) : nullptr);
+
+    if (support_layer != nullptr && m_support_islands_layer != m_layer) {
+        // The support islands, built once per support layer from its extrusions. The lines are widened by half of the
+        // base pattern spacing, so that the lines of one support area merge into one island and only travels between
+        // separate support areas count as travels between islands.
+        Polylines polylines;
+        support_layer->support_fills.collect_polylines(polylines);
+        double spacing = 0.;
+        if (const PrintObject *object = m_layer->object(); object != nullptr)
+            spacing = std::max(object->config().support_base_pattern_spacing.value,
+                               object->config().support_interface_spacing.value);
+        const float radius = float(tolerance) / 2.f + float(scale_(spacing / 2. + 0.1));
+        m_support_islands  = polylines.empty() ? ExPolygons() : union_ex(offset(polylines, radius));
+        m_support_islands_bboxes.clear();
+        m_support_islands_bboxes.reserve(m_support_islands.size());
+        for (const ExPolygon &island : m_support_islands)
+            m_support_islands_bboxes.emplace_back(get_extents(island.contour));
+        m_support_islands_layer = m_layer;
+    }
+
+    const ExPolygons empty;
+    const ExPolygons &object_islands  = object_layer != nullptr ? object_layer->lslices : empty;
+    const ExPolygons &support_islands = support_layer != nullptr ? m_support_islands : empty;
+    const size_t      n_object        = object_islands.size();
+    const bool        object_bboxes   = object_layer != nullptr && object_layer->lslices_bboxes.size() == n_object;
+
+    const auto island = [&](size_t i) -> const ExPolygon & { return i < n_object ? object_islands[i] : support_islands[i - n_object]; };
+    const auto near_bbox = [&](size_t i) {
+        BoundingBox bbox = i < n_object ? (object_bboxes ? object_layer->lslices_bboxes[i] : get_extents(object_islands[i].contour)) :
+                                          m_support_islands_bboxes[i - n_object];
+        bbox.offset(tolerance);
+        return bbox.contains(point);
+    };
+
+    const size_t n_all    = n_object + support_islands.size();
+    int          near_idx = -1;
+    for (size_t i = 0; i < n_all; ++i) {
+        if (!near_bbox(i))
+            continue;
+        if (island(i).contains(point))
             return int(i);
-        if (near_idx == -1 && (islands[i].point_projection(point) - point).cast<double>().norm() <= double(tolerance))
+        if (near_idx == -1 && (island(i).point_projection(point) - point).cast<double>().norm() <= double(tolerance))
             near_idx = int(i);
     }
     return near_idx;
@@ -10895,7 +10933,8 @@ bool GCode::needs_retraction(const Polyline &travel, ExtrusionRole role, LiftTyp
     const RetractLiftEnforceType lift_enforce = RetractLiftEnforceType(FILAMENT_CONFIG(retract_lift_enforce));
     const bool force_part_change_lift = travel.length() > SCALED_EPSILON &&
         ((lift_enforce == RetractLiftEnforceType::rletBetweenObjects && m_travel_to_other_object) ||
-         (lift_enforce == RetractLiftEnforceType::rletBetweenIslands && m_travel_between_islands));
+         (lift_enforce == RetractLiftEnforceType::rletBetweenIslands && m_travel_between_islands) ||
+         (m_travel_from_prime_tower && m_config.prime_tower_z_hop.value));
     if (!force_after_outer_wall && !force_part_change_lift && travel.length() < scale_(FILAMENT_CONFIG(retraction_minimum_travel))) {
         // skip retraction if the move is shorter than the configured threshold
         return false;
@@ -11084,6 +11123,10 @@ std::string GCode::retract(bool toolchange, bool is_last_retraction, LiftType li
     else {
         can_lift = false;
     }
+
+    // ORCA: prime_tower_z_hop lifts on the travel from the prime tower back to the print, whatever the surface.
+    if (m_travel_from_prime_tower && m_config.prime_tower_z_hop.value)
+        can_lift = true;
 
     if (needs_lift && can_lift) {
         if (apply_instantly)

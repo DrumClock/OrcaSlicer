@@ -1344,6 +1344,7 @@ static std::vector<std::string> s_Preset_print_options{
     "prime_tower_enable_framework",
     "prime_tower_width",
     "prime_tower_brim_width",
+    "prime_tower_z_hop",
     "prime_tower_skip_points",
     "prime_volume",
     "prime_tower_infill_gap",

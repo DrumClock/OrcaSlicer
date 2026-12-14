@@ -8611,6 +8611,16 @@ void PrintConfigDef::init_fff_params()
     def->enum_labels.push_back(L("Auto"));
     def->set_default_value(new ConfigOptionFloat(3.));
 
+    // ORCA: Z-hop after prime tower
+    def = this->add("prime_tower_z_hop", coBool);
+    def->label = L("Z-hop after prime tower");
+    def->tooltip = L("Always lift Z on the travel from the prime tower back to the print, regardless of the "
+                     "\"On surfaces\" setting of Z-hop. This prevents the nozzle from dragging over the printed part "
+                     "after a filament change. Other travels keep following the Z-hop settings.\n"
+                     "Z-hop height must be set above zero.");
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(false));
+
     def = this->add("wipe_tower_cone_angle", coFloat);
     def->label = L("Stabilization cone apex angle");
     def->tooltip = L("Angle at the apex of the cone that is used to stabilize the wipe tower. "

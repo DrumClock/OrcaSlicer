@@ -912,8 +912,15 @@ protected:
     bool                                m_travel_to_other_object { false };
     // Orca: set by travel_to() when the travel leaves the current island (retract_lift_enforce = Between Islands).
     bool                                m_travel_between_islands { false };
-    // Orca: index of the layer island (lslices) containing the point, -1 if none.
+    // Orca: set when leaving the prime tower, the next travel goes back to the print (prime_tower_z_hop).
+    bool                                m_travel_from_prime_tower { false };
+    // Orca: index of the island of the current layer containing the point, -1 if none. On a support layer the islands
+    // of the object at the same height come first, then the islands of the support.
     int                                 island_index(const Point &point) const;
+    // Orca: islands of the support layer, built from its extrusions on demand (SupportLayer::support_islands is not filled).
+    mutable const Layer                *m_support_islands_layer { nullptr };
+    mutable ExPolygons                  m_support_islands;
+    mutable std::vector<BoundingBox>    m_support_islands_bboxes;
 
     // 1 << 0: A1 series cannot supprot traditional timelapse when printing by object (cannot turn on timelapse)
     // 1 << 1: A1 series cannot supprot traditional timelapse with spiral vase mode   (cannot turn on timelapse)
